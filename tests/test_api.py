@@ -119,5 +119,92 @@ class TestFlaskAPI(unittest.TestCase):
         self.assertTrue(all(t["member"] for t in snap["terminals"]))
 
 
+@unittest.skipUnless(HAS_FLASK, "当前解释器未安装 Flask")
+class TestHardwareWriteAPI(unittest.TestCase):
+    def setUp(self):
+        self.app = create_app()
+        self.app.testing = True
+        self.client = self.app.test_client()
+
+    def hw(self, resp):
+        return resp.get_json()["snapshot"]["hw"]
+
+    def test_state_contains_hw_block_and_frame_has_path(self):
+        resp = self.client.get("/api/state")
+        hw = resp.get_json()["hw"]
+        self.assertIn("writes", hw)
+        self.assertTrue(hw["synced"])
+        self.assertEqual(hw["desired_keys"],
+                         ["p1|g-main", "p2|g-main", "p3|g-seminar", "p4|g-main"])
+
+        resp = self.client.post("/api/frame", json={"group_id": "g-main"})
+        frame = resp.get_json()["frame"]
+        self.assertEqual(frame["data_path"], "hardware")
+        self.assertEqual(frame["path_summary"], {"hardware": 3, "software": 0})
+        self.assertTrue(all(d["path"] == "hardware" for d in frame["deliveries"]
+                            if d["delivered"]))
+
+    def test_config_accepts_hw_write_duration(self):
+        resp = self.client.post("/api/config", json={"hw_write_duration": 0.5})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["snapshot"]["config"]["hw_write_duration"], 0.5)
+        bad = self.client.post("/api/config", json={"hw_write_duration": 999})
+        self.assertEqual(bad.status_code, 400)
+
+    def test_fail_arm_and_retry_over_http(self):
+        # 配置 1s 写表；注入下一笔失败；P4 离组并推进 8+1s
+        self.client.post("/api/config", json={"response_window": 3, "stop_deadline": 8,
+                                              "hw_write_duration": 1.0})
+        resp = self.client.post("/api/hw/fail-arm", json={"armed": True})
+        self.assertTrue(self.hw(resp)["fail_armed"])
+
+        self.client.post("/api/terminals/t-d1/leave")
+        self.client.post("/api/clock/advance", json={"seconds": 8})
+        # 停转后、写表在途：帧走软件
+        fr = self.client.post("/api/frame", json={"group_id": "g-main"}).get_json()["frame"]
+        self.assertEqual(fr["path_summary"], {"hardware": 0, "software": 2})
+
+        adv = self.client.post("/api/clock/advance", json={"seconds": 1}).get_json()
+        hw = adv["snapshot"]["hw"]
+        w1 = next(w for w in hw["writes"] if w["id"] == "W0001")
+        self.assertEqual(w1["status"], "failed")
+        self.assertFalse(hw["fail_armed"])
+
+        # 失败后重试
+        resp = self.client.post("/api/hw/retry", json={"write_id": "W0001"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["write"]["id"], "W0002")
+        # 在途重复重试 -> 400
+        dup = self.client.post("/api/hw/retry", json={"write_id": "W0001"})
+        self.assertEqual(dup.status_code, 400)
+
+        self.client.post("/api/clock/advance", json={"seconds": 1})
+        state = self.client.get("/api/state").get_json()
+        self.assertTrue(state["hw"]["synced"])
+        self.assertAlmostEqual(state["hw"]["last_resume_t"], 10.0, places=3)
+        fr = self.client.post("/api/frame", json={"group_id": "g-main"}).get_json()["frame"]
+        self.assertEqual(fr["path_summary"], {"hardware": 2, "software": 0})
+
+    def test_mid_write_port_change_over_http(self):
+        self.client.post("/api/config", json={"hw_write_duration": 2.0})
+        self.client.post("/api/terminals/t-d1/leave")
+        self.client.post("/api/clock/advance", json={"seconds": 8})   # T+8 停转 W0001@10
+        self.client.post("/api/clock/advance", json={"seconds": 1})    # T+9
+        self.client.post("/api/terminals/t-d1/join")                  # 途中再变
+        adv = self.client.post("/api/clock/advance", json={"seconds": 1}).get_json()  # T+10 W1 done
+        hw = adv["snapshot"]["hw"]
+        self.assertEqual(hw["active_write"]["id"], "W0002")          # 自动补发
+        self.assertEqual(hw["active_write"]["reason"], "catchup")
+        adv = self.client.post("/api/clock/advance", json={"seconds": 2}).get_json()  # T+12
+        hw = adv["snapshot"]["hw"]
+        self.assertTrue(hw["synced"])
+        self.assertAlmostEqual(hw["last_resume_t"], 12.0, places=3)
+
+    def test_retry_without_failure_returns_400(self):
+        resp = self.client.post("/api/hw/retry", json={})
+        self.assertEqual(resp.status_code, 400)
+        self.assertFalse(resp.get_json()["ok"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

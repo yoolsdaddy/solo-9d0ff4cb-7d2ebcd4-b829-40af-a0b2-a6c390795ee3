@@ -22,7 +22,23 @@
 * “发送一帧样例直播数据”是即时动作：按当前各端口转发状态计算投递端口清单。
 
 时钟是虚拟秒，由 API / 网页显式推进；引擎内部用最小堆调度
-``report / window_end / stop_check`` 三类定时事件。
+``report / window_end / stop_check / hw_write_done`` 四类定时事件。
+
+硬件写表子系统（名单双平面）
+----------------------------
+* **软件当前名单（desired list）**：状态机算出的、此刻应当转发的
+  ``(端口, 组播组)`` 集合；入组恢复 / 核对停转会改变它。
+* **硬件已装名单（installed table）**：硬件表中最近一笔**成功**写表装入的
+  名单镜像；写表耗时为 ``hw_write_duration``（H 秒），沿用同一虚拟时钟堆
+  调度 ``hw_write_done`` 事件。
+* 名单变化且写表器空闲时，立即发起一笔全量名单写表（记录目标版本/快照、
+  发起与预计完成时刻）；在途期间名单再变只标记“途中再变”，该笔仍按发起
+  时快照写入，成功后若已装名单仍落后则自动补发下一笔（catch-up）。
+* 可一次性指定“下一笔写表失败”：该笔完成时落为 failed，已装名单不变；
+  之后可人工 retry，重试写当前最新名单。
+* 每帧只向**当时应转发**的端口各送一份：已装名单 == 当前名单且无在途写表
+  时该份走 ``hardware``；写表在途 / 失败 / 已装过时走 ``software`` 兜底。
+  最近一次“过时 → 同步”的完成时刻记为硬件恢复转发时刻。
 """
 
 from __future__ import annotations
@@ -134,14 +150,19 @@ DEFAULT_TERMINALS: list[tuple[str, str, str, str, float]] = [
 DEFAULT_CONFIG: dict[str, float] = {
     "response_window": 3.0,  # 应答时长 W（秒）
     "stop_deadline": 8.0,    # 停转时限 D（秒，自首轮首条离组起）
+    "hw_write_duration": 2.0,  # 硬件写表耗时 H（秒，沿虚拟时钟推进）
 }
 
 LIMITS = {
     "response_window": (0.2, 60.0),
     "stop_deadline": (0.2, 120.0),
+    "hw_write_duration": (0.2, 30.0),
     "answer_delay": (0.0, 30.0),
     "advance": (0.0, 3600.0),
 }
+
+#: 硬件写表记录最多保留条数（含初始基线一笔）。
+MAX_HW_WRITES = 120
 
 # 一键剧本：name -> (标题, 说明)
 SCENARIOS: dict[str, dict[str, str]] = {
@@ -164,6 +185,16 @@ SCENARIOS: dict[str, dict[str, str]] = {
     "late-report": {
         "title": "场景 E · 应答时长过短，迟到回报无效",
         "desc": "把应答时长设为 1s，学生机 2.6s 后的回报落在窗口外，端口仍按停转时限停流。",
+    },
+    "hw-lag-mid-change": {
+        "title": "场景 F · 硬件写表滞后，写表途中端口再变",
+        "desc": "P4 停转触发写表（H=2s）；写表在途时 P4 又入组，旧笔按旧名单写入后自动补发，"
+                "帧先走软件兜底，T+12s 当前名单装好后恢复硬件转发。",
+    },
+    "hw-write-fail-retry": {
+        "title": "场景 G · 指定下一笔写表失败，失败后重试",
+        "desc": "注入下一笔写表失败：P4 停转后的写表在 T+9s 落为失败、硬件旧表不变，"
+                "帧全程走软件；点击重试，新写表 T+10s 成功并恢复硬件转发。",
     },
 }
 
@@ -230,11 +261,40 @@ class DrillEngine:
                 "restore_count": 0,
                 "frame_count": 0,
                 "frame_port_deliveries": 0,
+                "frame_hw_copies": 0,
+                "frame_sw_copies": 0,
+                "hw_write_started": 0,
+                "hw_write_success": 0,
+                "hw_write_failed": 0,
+                "hw_retry_count": 0,
+                "hw_resume_count": 0,
             }
+
+            # ---- 硬件转发双平面状态 -------------------------------------
+            # 软件当前名单（应转发集合）的版本号与键列表；每次停转/恢复 +1。
+            self.hw_desired_version: int = 0
+            self.hw_desired_keys: list[str] = self._compute_desired_keys()
+            # 硬件已装名单：最近一笔成功写表装入的键集合 / 目标版本。
+            self.hw_installed_version: int = 0
+            self.hw_installed_keys: set[str] = set(self.hw_desired_keys)
+            # 写表记录（W0000 为初始基线）、按 id 索引、当前在途笔 id。
+            self.hw_writes: list[dict[str, Any]] = []
+            self.hw_writes_by_id: dict[str, dict[str, Any]] = {}
+            self.hw_write_seq: int = 0
+            self.hw_active_write_id: Optional[str] = None
+            # 一次性故障注入：下一笔完成的写表判失败。
+            self.hw_fail_armed: bool = False
+            # 最近一次“过时 -> 同步、恢复硬件转发”的时刻。
+            self.hw_last_resume_t: Optional[float] = None
+            self.hw_last_resume_clock: Optional[str] = None
+            # 初始硬件表与当前名单一致，数据面直接走硬件。
+            self.hw_converged: bool = True
+            self._hw_add_baseline_write()
 
             self._add_event(
                 "system",
-                "演练环境已初始化：4 个交换机端口、8 台样例终端全部入组，虚拟时钟归零（08:00:00.0）。",
+                "演练环境已初始化：4 个交换机端口、8 台样例终端全部入组，虚拟时钟归零（08:00:00.0）；"
+                "硬件表已按初始转发名单装好 4 条端口-组表项，帧默认走硬件转发。",
                 t=0.0,
             )
             return self.snapshot()
@@ -304,8 +364,9 @@ class DrillEngine:
 
     # ------------------------------------------------------------- 参数配置
     def update_config(self, response_window: Any = None,
-                     stop_deadline: Any = None) -> dict[str, Any]:
-        """更新应答时长 / 停转时限；只对**之后新建**的核对轮次生效。"""
+                     stop_deadline: Any = None,
+                     hw_write_duration: Any = None) -> dict[str, Any]:
+        """更新应答时长 / 停转时限 / 硬件写表耗时；均只对**之后新建**的对象生效。"""
         with self._lock:
             cfg = dict(self.config)
             if response_window is not None:
@@ -314,13 +375,17 @@ class DrillEngine:
             if stop_deadline is not None:
                 cfg["stop_deadline"] = self._number(
                     stop_deadline, "停转时限", *LIMITS["stop_deadline"])
+            if hw_write_duration is not None:
+                cfg["hw_write_duration"] = self._number(
+                    hw_write_duration, "硬件写表耗时", *LIMITS["hw_write_duration"])
             if cfg["stop_deadline"] < cfg["response_window"] - 1e-9:
                 raise EngineError("停转时限不能小于应答时长：应答窗口必须包含在停转时限之内。")
             self.config = cfg
             self._add_event(
                 "config",
                 f"演练参数已更新：应答时长 W={cfg['response_window']:g}s，"
-                f"停转时限 D={cfg['stop_deadline']:g}s（对新一轮核对生效）。",
+                f"停转时限 D={cfg['stop_deadline']:g}s（对新一轮核对生效）；"
+                f"硬件写表耗时 H={cfg['hw_write_duration']:g}s（对之后新建的写表生效）。",
             )
             return self.snapshot()
 
@@ -380,6 +445,11 @@ class DrillEngine:
                     group_id=term.group_id,
                     terminal_id=term.id,
                     restore_t=round(now, 3),
+                )
+                # 当前软件名单重新加入该表项 -> 硬件表需要写回新名单。
+                self._hw_on_desired_changed(
+                    reason="restore", key=key, t=now,
+                    reason_text=f"{port['name']} 停转后入组恢复，重新装入 {group['addr']} 表项",
                 )
 
             return {"ok": True, "event": event, "snapshot": self.snapshot()}
@@ -563,6 +633,8 @@ class DrillEngine:
             self._on_window_end(timer.payload, timer.at)
         elif timer.kind == "stop_check":
             self._on_stop_check(timer.payload, timer.at)
+        elif timer.kind == "hw_write_done":
+            self._on_hw_write_done(timer.payload, timer.at)
 
     def _on_report(self, payload: dict[str, Any], rt: float) -> None:
         rnd = self.rounds.get(payload.get("round_id", ""))
@@ -644,6 +716,274 @@ class DrillEngine:
             t=t, round_id=rnd["id"], stop_t=round(t, 3), start_t=rnd["start_t"],
             port_id=rnd["port_id"], group_id=rnd["group_id"],
         )
+        # 当前软件名单移除该表项 -> 硬件表需要写下新名单（写表耗时走虚拟时钟）。
+        self._hw_on_desired_changed(
+            reason="stop", key=key, t=t,
+            reason_text=f"{rnd['port_name']} 核对超时停转，移除 {rnd['group_addr']} 表项",
+        )
+
+    # ------------------------------------------------------------- 硬件写表
+    def _compute_desired_keys(self) -> list[str]:
+        """软件当前转发名单：拓扑上有该组终端且状态机判定 forwarding 的端口-组键。"""
+        keys: list[str] = []
+        for port in PORTS:
+            for group in GROUPS:
+                key = self._key(port["id"], group["id"])
+                if self.tracked.get(key) and self.forwarding.get(key, False):
+                    keys.append(f"{port['id']}|{group['id']}")
+        return sorted(keys)
+
+    def _hw_key_label(self, key: str) -> str:
+        """把 ``p1|g-main`` 渲染成 ``P1 · 239.10.1.10`` 供事件/界面阅读。"""
+        pid, gid = key.split("|", 1)
+        port = self.ports.get(pid, {})
+        group = self.groups.get(gid, {})
+        return f"{port.get('name', pid)} · {group.get('addr', gid)}"
+
+    def _hw_add_baseline_write(self) -> dict[str, Any]:
+        """重置后登记一笔 W0000 基线：初始硬件表与初始名单一致。"""
+        keys = list(self.hw_desired_keys)
+        job: dict[str, Any] = {
+            "id": "W0000", "attempt": 0, "reason": "baseline",
+            "reason_text": "演练初始化：硬件表按初始转发名单预装",
+            "trigger_key": None, "retried_from": None,
+            "created_t": 0.0, "created_clock": format_clock(0.0),
+            "duration": 0.0, "finish_at": 0.0, "finish_clock": format_clock(0.0),
+            "target_version": 0, "target_keys": keys, "target_count": len(keys),
+            "status": "success", "result_t": 0.0, "result_clock": format_clock(0.0),
+            "fail_injected": False, "error": None,
+            "mid_changes": 0, "mid_change_keys": [],
+        }
+        self.hw_writes.append(job)
+        self.hw_writes_by_id[job["id"]] = job
+        return job
+
+    def _hw_hardware_path_enabled(self) -> bool:
+        """数据面路径策略：无在途写表且已装名单与当前名单完全一致才走硬件。"""
+        if self.hw_active_write_id is not None:
+            return False
+        return set(self.hw_installed_keys) == set(self._compute_desired_keys())
+
+    def _hw_latest_failed(self) -> Optional[dict[str, Any]]:
+        for job in reversed(self.hw_writes):
+            if job["status"] == "failed":
+                return job
+        return None
+
+    def arm_hw_failure(self, armed: Any) -> dict[str, Any]:
+        """打开 / 关闭“下一笔写表失败”的一次性故障注入开关。"""
+        with self._lock:
+            self.hw_fail_armed = bool(armed)
+            if self.hw_fail_armed:
+                msg = ("故障注入已就位：下一笔**完成**的硬件写表将返回失败（一次性，"
+                       "触发后自动解除）；失败后可在写表记录中重试。")
+            else:
+                msg = "已取消下一笔写表失败注入；之后完成的写表将正常成功。"
+            self._add_event("hw_arm", msg, t=self.now, armed=self.hw_fail_armed)
+            return self.snapshot()
+
+    def retry_hw_write(self, write_id: Optional[str] = None) -> dict[str, Any]:
+        """重试指定（或最近一笔）失败写表；重试写入当前最新名单，耗时取当前 H。"""
+        with self._lock:
+            if self.hw_active_write_id is not None:
+                raise EngineError("已有硬件写表任务在途，请等该笔完成后再重试。")
+            old: Optional[dict[str, Any]] = None
+            if write_id is not None:
+                old = self.hw_writes_by_id.get(str(write_id))
+                if old is None:
+                    raise EngineError(f"未知写表记录：{write_id}")
+                if old["status"] != "failed":
+                    raise EngineError(f"写表 {old['id']} 当前不是失败状态，无需重试。")
+                if any(w.get("retried_from") == old["id"] for w in self.hw_writes):
+                    raise EngineError(f"写表 {old['id']} 已经发起过重试，请重试最新一笔失败记录。")
+            else:
+                old = self._hw_latest_failed()
+                if old is None:
+                    raise EngineError("当前没有失败的写表记录，无需重试。")
+                if any(w.get("retried_from") == old["id"] for w in self.hw_writes):
+                    raise EngineError("最近的失败写表已经重试，请查看最新写表记录。")
+            if self._hw_hardware_path_enabled():
+                raise EngineError("硬件已装名单与当前名单一致，无需重试写表。")
+            assert old is not None
+            self.stats["hw_retry_count"] += 1
+            return self._hw_create_write(
+                reason="retry", t=self.now,
+                reason_text=f"人工重试 {old['id']}（原第 {old['attempt']} 次尝试失败）",
+                trigger_key=old.get("trigger_key"), retry_of=old["id"],
+                attempt=int(old["attempt"]) + 1,
+            )
+
+    def _hw_on_desired_changed(self, *, reason: str, key: tuple[str, str], t: float,
+                               reason_text: str) -> None:
+        """软件名单因停转/恢复变化：升版本、记差异事件，并驱动写表器跟上。"""
+        self.hw_desired_version += 1
+        new_keys = self._compute_desired_keys()
+        old_set = set(self.hw_desired_keys)
+        new_set = set(new_keys)
+        added = sorted(new_set - old_set)
+        removed = sorted(old_set - new_set)
+        self.hw_desired_keys = new_keys
+        self.hw_converged = False
+
+        diff_parts: list[str] = []
+        if added:
+            diff_parts.append("新增 " + "、".join(self._hw_key_label(k) for k in added))
+        if removed:
+            diff_parts.append("移除 " + "、".join(self._hw_key_label(k) for k in removed))
+        diff_text = "；".join(diff_parts) or "名单内容不变"
+        self._add_event(
+            "hw_change",
+            f"软件当前转发名单更新到 v{self.hw_desired_version}（共 {len(new_keys)} 条）："
+            f"{reason_text}。名单差异：{diff_text}。",
+            t=t, reason=reason, trigger_key=f"{key[0]}|{key[1]}",
+            hw_version=self.hw_desired_version, added_keys=added, removed_keys=removed,
+        )
+        self._hw_ensure_write(reason=reason, t=t,
+                              trigger_key=f"{key[0]}|{key[1]}", reason_text=reason_text)
+
+    def _hw_ensure_write(self, *, reason: str, t: float,
+                         trigger_key: Optional[str], reason_text: str) -> dict[str, Any]:
+        """写表器单飞：空闲则新建一笔；在途则在该笔上记录“途中再变”。"""
+        active_id = self.hw_active_write_id
+        if active_id is not None:
+            job = self.hw_writes_by_id[active_id]
+            job["mid_changes"] += 1
+            if trigger_key and trigger_key not in job["mid_change_keys"]:
+                job["mid_change_keys"].append(trigger_key)
+            self._add_event(
+                "hw_write",
+                f"写表 {job['id']} 正在写表途中（计划 {t_label(job['finish_at'])} 出结果），"
+                f"期间当前名单再次变化（第 {job['mid_changes']} 次）；该笔仍按发起时 "
+                f"v{job['target_version']} 快照写入，完成后若已装名单落后将自动补发下一笔。",
+                t=t, write_id=job["id"], mid_changes=job["mid_changes"],
+            )
+            return job
+        return self._hw_create_write(reason=reason, t=t, trigger_key=trigger_key,
+                                     reason_text=reason_text)
+
+    def _hw_create_write(self, *, reason: str, t: float, reason_text: str,
+                         trigger_key: Optional[str] = None,
+                         retry_of: Optional[str] = None,
+                         attempt: int = 1) -> dict[str, Any]:
+        """创建一笔写表任务并把完成事件压入虚拟时钟堆。"""
+        self.hw_write_seq += 1
+        wid = f"W{self.hw_write_seq:04d}"
+        duration = float(self.config["hw_write_duration"])
+        target_keys = self._compute_desired_keys()
+        finish_at = round(t + duration, 3)
+        job: dict[str, Any] = {
+            "id": wid,
+            "attempt": int(attempt),
+            "reason": reason,  # stop | restore | catchup | retry
+            "reason_text": reason_text,
+            "trigger_key": trigger_key,
+            "retried_from": retry_of,
+            "created_t": round(float(t), 3),
+            "created_clock": format_clock(t),
+            "duration": round(duration, 3),
+            "finish_at": finish_at,
+            "finish_clock": format_clock(finish_at),
+            "target_version": self.hw_desired_version,
+            "target_keys": list(target_keys),
+            "target_count": len(target_keys),
+            "status": "pending",  # pending | success | failed
+            "result_t": None,
+            "result_clock": None,
+            "fail_injected": False,
+            "error": None,
+            "mid_changes": 0,
+            "mid_change_keys": [],
+        }
+        self.hw_writes.append(job)
+        self.hw_writes_by_id[wid] = job
+        if len(self.hw_writes) > MAX_HW_WRITES:
+            # 始终保留 W0000 基线，淘汰最老的真实写表记录。
+            while len(self.hw_writes) > MAX_HW_WRITES:
+                oldest = self.hw_writes[1] if self.hw_writes[0]["id"] == "W0000" else self.hw_writes[0]
+                self.hw_writes.pop(self.hw_writes.index(oldest))
+                self.hw_writes_by_id.pop(oldest["id"], None)
+        self.hw_active_write_id = wid
+        self.stats["hw_write_started"] += 1
+        self._push_timer(finish_at, "hw_write_done", {"write_id": wid})
+        retry_note = f"，重试自 {retry_of}" if retry_of else ""
+        self._add_event(
+            "hw_write",
+            f"硬件表写表 {wid} 开始（第 {attempt} 次尝试{retry_note}）：写入当前名单 "
+            f"v{self.hw_desired_version} 共 {len(target_keys)} 条表项，写表耗时 {duration:g}s，"
+            f"沿虚拟时钟于 {t_label(finish_at)}（{format_clock(finish_at)}）出结果。",
+            t=t, write_id=wid, attempt=attempt, reason=reason,
+            finish_at=finish_at, target_version=self.hw_desired_version,
+        )
+        return job
+
+    def _on_hw_write_done(self, payload: dict[str, Any], t: float) -> None:
+        """写表定时事件到期：按注入开关判失败，否则把目标快照装入硬件表并核对是否追平。"""
+        wid = payload.get("write_id", "")
+        job = self.hw_writes_by_id.get(wid)
+        if job is None or job["status"] != "pending":
+            return  # 重置后旧定时器 / 重复事件自然丢弃
+        job["result_t"] = round(t, 3)
+        job["result_clock"] = format_clock(t)
+        self.hw_active_write_id = None
+
+        # 一次性故障注入：本笔失败，已装名单保持不变，等待人工重试。
+        if self.hw_fail_armed:
+            self.hw_fail_armed = False
+            job["status"] = "failed"
+            job["fail_injected"] = True
+            job["error"] = "故障注入：硬件表写入事务返回失败（模拟表项下发超时 / 设备 NACK）"
+            self.stats["hw_write_failed"] += 1
+            self._add_event(
+                "hw_write_fail",
+                f"写表 {wid} 于 {t_label(t)} 失败：{job['error']}。硬件已装名单保持旧镜像，"
+                f"当前各应转发端口的帧继续由软件按当前名单每端口送一份；可在写表记录中重试。",
+                t=t, write_id=wid, fail_injected=True,
+            )
+            return
+
+        job["status"] = "success"
+        self.hw_installed_keys = set(job["target_keys"])
+        self.hw_installed_version = job["target_version"]
+        self.stats["hw_write_success"] += 1
+        self._add_event(
+            "hw_write_ok",
+            f"写表 {wid} 于 {t_label(t)} 成功：硬件表已装入 {job['target_count']} 条表项"
+            f"（目标名单 v{job['target_version']}，本笔耗时 {job['duration']:g}s）。",
+            t=t, write_id=wid, target_version=job["target_version"],
+        )
+
+        desired_set = set(self._compute_desired_keys())
+        if desired_set == self.hw_installed_keys:
+            # 已装名单追上当前名单：恢复硬件转发并记录时刻。
+            if not self.hw_converged:
+                self.hw_converged = True
+                self.hw_last_resume_t = round(t, 3)
+                self.hw_last_resume_clock = format_clock(t)
+                self.stats["hw_resume_count"] += 1
+                self._add_event(
+                    "hw_resume",
+                    f"硬件表已跟上当前转发名单（v{self.hw_desired_version}，{len(desired_set)} 条）："
+                    f"自 {t_label(t)}（{format_clock(t)}）起，各应转发端口的直播帧恢复走硬件转发；"
+                    f"此前写表在途 / 未同步期间由软件按当前名单兜底，每帧每端口仅一份。",
+                    t=t, resume_t=round(t, 3), resume_clock=format_clock(t),
+                    hw_version=self.hw_desired_version,
+                )
+        else:
+            # 本笔写的是发起时快照，途中名单又变：自动补发一笔写当前名单。
+            missing = sorted(desired_set - self.hw_installed_keys)
+            extra = sorted(self.hw_installed_keys - desired_set)
+            self.hw_converged = False
+            self._add_event(
+                "hw_write",
+                f"写表 {wid} 装入的 v{job['target_version']} 快照已落后于当前 "
+                f"v{self.hw_desired_version}（待写入 {len(missing)} 条 / 待移除 {len(extra)} 条）；"
+                f"自动补发下一笔写表，继续把硬件表追到新名单。",
+                t=t, write_id=wid, catchup=True,
+            )
+            self._hw_create_write(
+                reason="catchup", t=t,
+                reason_text="上一笔写表途中名单再变后的自动补发",
+            )
 
     # ------------------------------------------------------------- 样例帧
     def send_frame(self, group_id: Optional[str] = None) -> dict[str, Any]:
@@ -655,8 +995,15 @@ class DrillEngine:
             self.frame_seq += 1
             fid = f"F{self.frame_seq:04d}"
 
+            # 本帧的数据面路径策略：硬件表已装当前名单且无在途写表 -> 硬件；
+            # 否则所有“当前应转发”端口的这一份都由软件按当前名单兜底。
+            hw_path = self._hw_hardware_path_enabled()
+            active_hw = self.hw_writes_by_id.get(self.hw_active_write_id) if self.hw_active_write_id else None
+            failed_hw = self._hw_latest_failed()
+
             deliveries: list[dict[str, Any]] = []
             delivered_ports = 0
+            path_counts = {"hardware": 0, "software": 0}
             for port in PORTS:
                 key = self._key(port["id"], gid)
                 has_topology = self.tracked[key]
@@ -665,6 +1012,8 @@ class DrillEngine:
                            if t.port_id == port["id"] and t.group_id == gid and t.member]
                 rnd = self._active_round(key)
 
+                path: Optional[str] = None
+                path_reason: Optional[str] = None
                 if not has_topology:
                     state = "absent"
                     delivered = False
@@ -679,6 +1028,27 @@ class DrillEngine:
                         reason = f"本轮核对已通过（{self._outcome_text(rnd['outcome'])}），继续转发"
                     else:
                         reason = "端口组播转发状态正常"
+                    # 每帧只向该端口送一份；这份走硬件还是软件由写表同步状态决定。
+                    path = "hardware" if hw_path else "software"
+                    path_counts[path] += 1
+                    if hw_path:
+                        path_reason = (
+                            f"硬件已装名单与当前名单一致（已装 v{self.hw_installed_version}，"
+                            f"{len(self.hw_installed_keys)} 条表项），本帧这一份走硬件转发。"
+                        )
+                    elif active_hw is not None:
+                        path_reason = (
+                            f"硬件写表 {active_hw['id']} 在途（目标 v{active_hw['target_version']}、"
+                            f"{active_hw['target_count']} 条，预计 T+{active_hw['finish_at']:.1f}s 出结果），"
+                            f"当前名单尚未装入；按演练策略本帧改走软件，按当前名单向 {port['name']} 送一份。"
+                        )
+                    elif failed_hw is not None and failed_hw["status"] == "failed":
+                        path_reason = (
+                            f"最近写表 {failed_hw['id']} 失败：{failed_hw['error'] or '写入失败'}；"
+                            f"硬件表保持旧名单，本帧走软件按当前名单送一份，重试成功后恢复硬件。"
+                        )
+                    else:
+                        path_reason = "硬件已装名单落后于当前名单，本帧走软件按当前名单兜底送一份。"
                 else:
                     state = "stopped"
                     delivered = False
@@ -696,9 +1066,21 @@ class DrillEngine:
                     "state": state,
                     "delivered": delivered,
                     "reason": reason,
+                    "path": path,
+                    "path_reason": path_reason,
+                    "copy_count": 1 if delivered else 0,
                     "member_ids": [t.id for t in members],
                     "member_names": [t.name for t in members],
                 })
+
+            if path_counts["hardware"] and path_counts["software"]:
+                data_path = "mixed"
+            elif path_counts["hardware"]:
+                data_path = "hardware"
+            elif path_counts["software"]:
+                data_path = "software"
+            else:
+                data_path = "none"
 
             frame = {
                 "id": fid,
@@ -712,20 +1094,34 @@ class DrillEngine:
                 "deliveries": deliveries,
                 "delivered_ports": delivered_ports,
                 "candidate_ports": sum(1 for d in deliveries if d["state"] != "absent"),
+                "data_path": data_path,
+                "path_summary": path_counts,
+                "hw_synced_at_frame": bool(hw_path),
             }
             self.frames.append(frame)
             if len(self.frames) > MAX_FRAMES:
                 del self.frames[: len(self.frames) - MAX_FRAMES]
             self.stats["frame_count"] += 1
             self.stats["frame_port_deliveries"] += delivered_ports
+            self.stats["frame_hw_copies"] += path_counts["hardware"]
+            self.stats["frame_sw_copies"] += path_counts["software"]
 
+            if data_path == "hardware":
+                path_text = f"路径全部硬件 ×{path_counts['hardware']}"
+            elif data_path == "software":
+                path_text = f"路径全部软件兜底 ×{path_counts['software']}"
+            elif data_path == "mixed":
+                path_text = (f"路径硬件 ×{path_counts['hardware']} / 软件 ×{path_counts['software']}")
+            else:
+                path_text = "无应转发端口"
             self._add_event(
                 "frame",
                 f"发出一帧样例直播数据 {fid}（{group['addr']} {group['name']}，1400B）："
                 f"送达 {delivered_ports}/{frame['candidate_ports']} 个相关端口"
-                f"（全部 4 个端口中 {delivered_ports} 个收到）。",
+                f"（全部 4 个端口中 {delivered_ports} 个收到，每端口仅一份）；{path_text}。",
                 frame_id=fid, group_id=gid,
                 delivered_ports=delivered_ports,
+                path_summary=dict(path_counts), data_path=data_path,
             )
             return frame
 
@@ -733,6 +1129,12 @@ class DrillEngine:
     def _outcome_text(outcome: Optional[str]) -> str:
         return {"report": "成员回报", "join": "核对期新入组",
                 "no_report": "无人回报"}.get(outcome or "", outcome or "")
+
+    @staticmethod
+    def _frame_path_text(frame: dict[str, Any]) -> str:
+        ps = frame.get("path_summary") or {}
+        return (f"送达 {frame['delivered_ports']}/{frame['candidate_ports']} 个相关端口，"
+                f"路径统计：硬件 ×{ps.get('hardware', 0)}、软件 ×{ps.get('software', 0)}（每端口仅一份）")
 
     # ------------------------------------------------------------- 一键剧本
     def run_scenario(self, name: str) -> dict[str, Any]:
@@ -826,6 +1228,76 @@ class DrillEngine:
                 self.send_frame("g-main")
                 record("发送样例帧", "P2 不在投递端口中。")
 
+            elif name == "hw-lag-mid-change":
+                self.update_config(3.0, 8.0, 2.0)
+                record("设置参数", "W=3s、D=8s；硬件写表耗时 H=2s：每笔写表都沿虚拟时钟 2s 出结果。")
+                self.leave("t-d1")
+                record("P4 唯一终端离组", "教务区值班终端 t-d1（P4 / 239.10.1.10）离组，P4 进入核对。")
+                advance(8.0)
+                record("推进 +8.0s", "T+8.0s 无有效回报，P4 准点停转；软件当前名单移除 P4（v1，3 条），"
+                                     "自动发起写表 W0001，预计 T+10.0s 完成。")
+                f1 = self.send_frame("g-main")
+                record("① 停转后立即发帧 @T+8.0s",
+                       "P4 已停转、不在应转发名单；" + self._frame_path_text(f1) +
+                       "——W0001 在途，P1/P2 这一份先走软件兜底。")
+                advance(1.0)
+                record("推进 +1.0s", "时钟到 T+9.0s，W0001 仍在途（T+10.0s 才到期）。")
+                self.join("t-d1")
+                record("② 写表途中 P4 重新入组 @T+9.0s",
+                       "停转后入组立即恢复 P4，当前名单回到 4 条（v2）；W0001 被记录“途中再变”，"
+                       "仍按发起时的 3 条快照写完，不打断本笔。")
+                f2 = self.send_frame("g-main")
+                record("③ 途中再变后发帧 @T+9.0s",
+                       "P4 立即回到应转发端口清单，但当前名单尚未装进硬件表；" +
+                       self._frame_path_text(f2) + "。")
+                advance(1.0)
+                record("推进 +1.0s",
+                       "T+10.0s W0001 成功，装入的却是不含 P4 的 v1 旧快照；引擎核对发现已装表落后于 "
+                       "v2，自动补发 W0002（4 条，H=2s，T+12.0s 完成）。")
+                f3 = self.send_frame("g-main")
+                record("④ 补发写表在途时发帧 @T+10.0s",
+                       "W0002 在途，" + self._frame_path_text(f3) + "；硬件写表记录里可看到两笔结果与差异。")
+                advance(2.0)
+                record("推进 +2.0s",
+                       "T+12.0s W0002 成功，硬件表装上当前 4 条名单；记录「恢复硬件转发时刻 T+12.0s」。")
+                f4 = self.send_frame("g-main")
+                record("⑤ 追平后发帧 @T+12.0s",
+                       self._frame_path_text(f4) + "——全部应转发端口恢复硬件路径。")
+
+            elif name == "hw-write-fail-retry":
+                self.update_config(3.0, 8.0, 1.0)
+                record("设置参数", "W=3s、D=8s；硬件写表耗时 H=1s，便于快速观察失败与重试。")
+                self.arm_hw_failure(True)
+                record("指定下一笔写表失败", "打开一次性故障注入：下一笔完成的写表（W0001）将返回失败，"
+                                            "触发后开关自动解除。")
+                self.leave("t-d1")
+                advance(8.0)
+                record("P4 离组并准点停转", "T+8.0s P4 停转，软件名单移除 P4（3 条）；"
+                                            "自动发起 W0001（H=1s，T+9.0s 出结果）。")
+                f1 = self.send_frame("g-main")
+                record("① 写表在途发帧 @T+8.0s",
+                       self._frame_path_text(f1) + "——写表未完成，路径为软件兜底。")
+                advance(1.0)
+                record("推进 +1.0s", "T+9.0s W0001 到期，按注入落为 failed：写表结果失败、"
+                                     "硬件已装名单保持初始旧镜像（仍含 P4）；故障注入已一次性消耗。")
+                f2 = self.send_frame("g-main")
+                record("② 失败后发帧 @T+9.0s",
+                       self._frame_path_text(f2) + "——写表失败 / 已装过时，帧继续走软件；"
+                                                  "HW 面板与写表记录出现「重试此笔」。")
+                w2 = self.retry_hw_write("W0001")
+                record("③ 失败后重试",
+                       f"对 W0001 发起第 2 次尝试 {w2['id']}：重试写入当前最新名单（3 条），"
+                       f"H=1s，预计 T+{w2['finish_at']:.1f}s 成功。")
+                f3 = self.send_frame("g-main")
+                record("④ 重试在途发帧 @T+9.0s",
+                       self._frame_path_text(f3) + "——W0002 尚未完成，仍走软件。")
+                advance(1.0)
+                record("推进 +1.0s", "T+10.0s W0002 成功，硬件表追上当前名单，"
+                                    "记录恢复硬件转发时刻 T+10.0s。")
+                f4 = self.send_frame("g-main")
+                record("⑤ 重试成功后发帧 @T+10.0s",
+                       self._frame_path_text(f4) + "——失败 → 软件兜底 → 重试成功 → 恢复硬件，链路完整。")
+
             return {
                 "name": name,
                 "title": meta["title"],
@@ -878,6 +1350,32 @@ class DrillEngine:
                         if last_rid else None,
                     })
 
+            desired_set = set(self.hw_desired_keys)
+            installed_set = set(self.hw_installed_keys)
+            active_job = (self.hw_writes_by_id.get(self.hw_active_write_id)
+                          if self.hw_active_write_id else None)
+            hw_payload = {
+                "duration": float(self.config["hw_write_duration"]),
+                "fail_armed": bool(self.hw_fail_armed),
+                "desired_version": self.hw_desired_version,
+                "installed_version": self.hw_installed_version,
+                "synced": self._hw_hardware_path_enabled(),
+                "converged": bool(self.hw_converged),
+                "desired_keys": list(self.hw_desired_keys),
+                "installed_keys": sorted(installed_set),
+                "pending_keys": sorted(desired_set - installed_set),
+                "stale_keys": sorted(installed_set - desired_set),
+                "active_write": copy.deepcopy(active_job) if active_job else None,
+                "writes": [copy.deepcopy(w) for w in reversed(self.hw_writes)],
+                "last_resume_t": self.hw_last_resume_t,
+                "last_resume_clock": self.hw_last_resume_clock,
+                "resume_count": self.stats["hw_resume_count"],
+                "write_started": self.stats["hw_write_started"],
+                "write_success": self.stats["hw_write_success"],
+                "write_failed": self.stats["hw_write_failed"],
+                "retry_count": self.stats["hw_retry_count"],
+            }
+
             payload = {
                 "now": round(self.now, 3),
                 "clock_text": format_clock(self.now),
@@ -892,6 +1390,7 @@ class DrillEngine:
                 "frames": [copy.deepcopy(f) for f in reversed(self.frames)],
                 "stats": dict(self.stats),
                 "pending_timers": len(self._heap),
+                "hw": hw_payload,
                 "scenarios": [{"id": k, **v} for k, v in SCENARIOS.items()],
             }
             return copy.deepcopy(payload)

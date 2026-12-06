@@ -47,7 +47,8 @@ def set_config():
     data = json_body()
     try:
         snapshot = engine().update_config(
-            data.get("response_window"), data.get("stop_deadline")
+            data.get("response_window"), data.get("stop_deadline"),
+            data.get("hw_write_duration"),
         )
     except EngineError as exc:
         return error_response(exc)
@@ -114,6 +115,29 @@ def send_frame():
     except EngineError as exc:
         return error_response(exc)
     return jsonify({"ok": True, "frame": frame, "snapshot": engine().snapshot()})
+
+
+# ---------------------------------------------------------------- 硬件写表
+@bp.post("/api/hw/fail-arm")
+def hw_fail_arm():
+    """打开 / 关闭“下一笔写表失败”的一次性故障注入。"""
+    data = json_body()
+    try:
+        snapshot = engine().arm_hw_failure(data.get("armed", True))
+    except EngineError as exc:
+        return error_response(exc)
+    return jsonify({"ok": True, "snapshot": snapshot})
+
+
+@bp.post("/api/hw/retry")
+def hw_retry():
+    """重试指定失败写表（body 可带 ``write_id``；缺省重试最近一笔失败）。"""
+    data = json_body()
+    try:
+        write = engine().retry_hw_write(data.get("write_id"))
+    except EngineError as exc:
+        return error_response(exc)
+    return jsonify({"ok": True, "write": write, "snapshot": engine().snapshot()})
 
 
 # ---------------------------------------------------------------- 剧本

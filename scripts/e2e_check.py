@@ -140,6 +140,145 @@ def main() -> int:
           and pg(sc["snapshot"], "p2|g-main")["last_round"]["status"] == "stopped",
           f"status={status}")
 
+    # ---- 路径 5：硬件写表 —— 失败注入 + 重试 ----------------------------
+    call("POST", "/api/clock/reset")
+    status, cfg = call("POST", "/api/config",
+                       {"response_window": 3.0, "stop_deadline": 8.0,
+                        "hw_write_duration": 0.5})
+    check("HW 配置：写表耗时 H=0.5s 可设置",
+          status == 200 and cfg["snapshot"]["config"]["hw_write_duration"] == 0.5,
+          f"status={status} body={cfg}")
+
+    status, st = call("GET", "/api/state")
+    hw0 = st["hw"]
+    check("HW 初始：已装名单=当前名单且有 W0000 基线",
+          hw0["synced"] and hw0["desired_keys"] == hw0["installed_keys"]
+          and hw0["writes"][-1]["id"] == "W0000" and hw0["writes"][-1]["status"] == "success",
+          f"hw={hw0}")
+
+    status, arm = call("POST", "/api/hw/fail-arm", {"armed": True})
+    check("HW 故障注入开关可打开", status == 200 and arm["snapshot"]["hw"]["fail_armed"] is True)
+
+    status, nofail = call("POST", "/api/hw/retry", {})
+    check("HW 无失败记录时重试返回 400", status == 400 and nofail.get("ok") is False,
+          f"status={status}")
+
+    call("POST", "/api/terminals/t-d1/leave")
+    status, adv = call("POST", "/api/clock/advance", {"seconds": 8.0})
+    hw = adv["snapshot"]["hw"]
+    w1 = hw["active_write"]
+    check("HW P4 停转自动发起 W0001（H=0.5，T+8.5 完成）",
+          w1 is not None and w1["id"] == "W0001" and w1["reason"] == "stop"
+          and abs(w1["finish_at"] - 8.5) < 1e-6 and w1["target_count"] == 3,
+          f"active={w1}")
+
+    status, fr = call("POST", "/api/frame", {"group_id": "g-main"})
+    frame = fr["frame"]
+    check("HW 写表在途：P1/P2 两份均走软件",
+          frame["path_summary"] == {"hardware": 0, "software": 2}, f"summary={frame['path_summary']}")
+    d4 = delivery(frame, "p4")
+    check("HW 停转端口 P4 不送达且 copy_count=0",
+          d4["state"] == "stopped" and d4["delivered"] is False and d4["copy_count"] == 0)
+
+    status, adv = call("POST", "/api/clock/advance", {"seconds": 1.0})
+    hw = adv["snapshot"]["hw"]
+    w1 = next(w for w in hw["writes"] if w["id"] == "W0001")
+    check("HW 下一笔写表按注入失败且开关一次性解除",
+          w1["status"] == "failed" and w1["fail_injected"] is True
+          and hw["fail_armed"] is False and hw["active_write"] is None
+          and hw["installed_keys"] == hw0["installed_keys"],
+          f"w1={w1} armed={hw['fail_armed']}")
+
+    status, fr = call("POST", "/api/frame", {"group_id": "g-main"})
+    p1 = delivery(fr["frame"], "p1")
+    check("HW 失败后帧走软件且说明点名 W0001",
+          fr["frame"]["path_summary"] == {"hardware": 0, "software": 2}
+          and p1["path"] == "software" and "W0001" in (p1.get("path_reason") or ""),
+          f"p1={p1}")
+
+    status, retry = call("POST", "/api/hw/retry", {"write_id": "W0001"})
+    check("HW 失败笔可重试，生成 W0002 第 2 次尝试",
+          status == 200 and retry["write"]["id"] == "W0002"
+          and retry["write"]["attempt"] == 2 and retry["write"]["retried_from"] == "W0001",
+          f"status={status} retry={retry}")
+    status, dup = call("POST", "/api/hw/retry", {"write_id": "W0001"})
+    check("HW 对已重试旧笔重复重试返回 400", status == 400, f"status={status}")
+
+    call("POST", "/api/clock/advance", {"seconds": 1.0})  # T+10，W0002@9.5 已完成
+    status, state = call("GET", "/api/state")
+    hw = state["hw"]
+    check("HW 重试成功后名单追平并记录恢复时刻 T+9.5",
+          hw["synced"] and hw["write_failed"] == 1 and hw["retry_count"] == 1
+          and abs(hw["last_resume_t"] - 9.5) < 1e-6,
+          f"hw={hw}")
+    status, fr = call("POST", "/api/frame", {"group_id": "g-main"})
+    check("HW 恢复后帧全部走硬件",
+          fr["frame"]["path_summary"] == {"hardware": 2, "software": 0},
+          f"summary={fr['frame']['path_summary']}")
+
+    # ---- 路径 6：写表途中端口再变（自动补发追平） ------------------------
+    call("POST", "/api/clock/reset")
+    call("POST", "/api/config", {"hw_write_duration": 1.0})
+    call("POST", "/api/terminals/t-d1/leave")
+    call("POST", "/api/clock/advance", {"seconds": 8.0})   # T+8 停转，W0001 @9
+    call("POST", "/api/clock/advance", {"seconds": 0.5})    # T+8.5，W0001 仍在途
+    status, join = call("POST", "/api/terminals/t-d1/join")  # T+8.5 P4 恢复，途中再变
+    hw = join["snapshot"]["hw"]
+    check("HW 途中再变：仍单飞 W0001 且 mid_changes=1",
+          hw["active_write"] is not None and hw["active_write"]["id"] == "W0001"
+          and hw["active_write"]["mid_changes"] == 1
+          and hw["active_write"]["mid_change_keys"] == ["p4|g-main"],
+          f"active={hw['active_write']}")
+
+    status, fr = call("POST", "/api/frame", {"group_id": "g-main"})
+    frame = fr["frame"]
+    check("HW 途中再变发帧：P1/P2/P4 三份全软件且各一份",
+          frame["path_summary"] == {"hardware": 0, "software": 3}
+          and sum(d["copy_count"] for d in frame["deliveries"]) == 3
+          and {d["port_id"] for d in frame["deliveries"] if d["delivered"]} == {"p1", "p2", "p4"},
+          f"frame={frame['path_summary']}")
+
+    status, adv = call("POST", "/api/clock/advance", {"seconds": 0.5})  # T+9 W1 完成
+    hw = adv["snapshot"]["hw"]
+    check("HW 旧笔按旧快照成功后自动补发 W0002(catchup)",
+          next(w for w in hw["writes"] if w["id"] == "W0001")["status"] == "success"
+          and hw["active_write"] is not None and hw["active_write"]["id"] == "W0002"
+          and hw["active_write"]["reason"] == "catchup"
+          and abs(hw["active_write"]["finish_at"] - 10.0) < 1e-6,
+          f"hw={hw}")
+
+    status, adv = call("POST", "/api/clock/advance", {"seconds": 1.0})  # T+10 W2 完成
+    hw = adv["snapshot"]["hw"]
+    check("HW 补发成功：T+10 追平并恢复硬件",
+          hw["synced"] and abs(hw["last_resume_t"] - 10.0) < 1e-6
+          and next(w for w in hw["writes"] if w["id"] == "W0002")["status"] == "success",
+          f"hw={hw}")
+    status, fr = call("POST", "/api/frame", {"group_id": "g-main"})
+    frame = fr["frame"]
+    check("HW 追平后最终帧 3 端口全硬件、总份数=3",
+          frame["path_summary"] == {"hardware": 3, "software": 0}
+          and sum(d["copy_count"] for d in frame["deliveries"]) == 3,
+          f"frame={frame['path_summary']}")
+
+    # 新剧本 F/G 可执行且关键结果正确
+    status, sf = call("POST", "/api/scenario/hw-lag-mid-change")
+    check("剧本 F（写表途中再变）执行并 T+12 恢复",
+          status == 200 and sf["snapshot"]["hw"]["last_resume_t"] == 12.0
+          and sf["snapshot"]["hw"]["synced"], f"status={status}")
+    status, sg = call("POST", "/api/scenario/hw-write-fail-retry")
+    check("剧本 G（失败重试）执行且 W0001 failed / W0002 success",
+          status == 200 and sg["snapshot"]["hw"]["last_resume_t"] == 10.0
+          and any(w["id"] == "W0001" and w["status"] == "failed" for w in sg["snapshot"]["hw"]["writes"])
+          and any(w["id"] == "W0002" and w["status"] == "success" for w in sg["snapshot"]["hw"]["writes"]),
+          f"status={status}")
+
+    # 页面包含硬件写表区块与新脚本逻辑
+    with urllib.request.urlopen(BASE + "/", timeout=10) as resp:
+        html2 = resp.read().decode("utf-8")
+    check("首页包含硬件写表卡片与过滤项",
+          "硬件写表演练" in html2 and "hwWriteLog" in html2
+          and "data-filter=\"hardware\"" in html2 and "api/hw/retry" in html2)
+
     print(f"\n共 {checks} 项核验，失败 {len(failures)} 项。")
     if failures:
         print("失败项：" + "；".join(failures))

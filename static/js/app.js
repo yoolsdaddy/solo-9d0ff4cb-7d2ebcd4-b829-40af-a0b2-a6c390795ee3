@@ -14,6 +14,12 @@ const KIND_META = {
   keep:        { label: '继续送流', cls: 'ev-keep' },
   stop:        { label: '停转',     cls: 'ev-stop' },
   restore:     { label: '恢复',     cls: 'ev-restore' },
+  hw_change:   { label: '名单变更', cls: 'ev-hw-change' },
+  hw_write:    { label: '写表',     cls: 'ev-hw-write' },
+  hw_write_ok: { label: '写表成功', cls: 'ev-hw-ok' },
+  hw_write_fail: { label: '写表失败', cls: 'ev-hw-fail' },
+  hw_resume:   { label: '恢复硬件', cls: 'ev-hw-resume' },
+  hw_arm:      { label: '故障注入', cls: 'ev-hw-arm' },
   frame:       { label: '直播帧',   cls: 'ev-frame' },
   config:      { label: '参数',     cls: 'ev-config' },
   system:      { label: '系统',     cls: 'ev-system' },
@@ -24,6 +30,7 @@ const FILTER_KINDS = {
   membership: new Set(['join', 'leave', 'leave-round']),
   query: new Set(['query', 'report', 'window_end']),
   verdict: new Set(['keep', 'stop', 'restore']),
+  hardware: new Set(['hw_change', 'hw_write', 'hw_write_ok', 'hw_write_fail', 'hw_resume', 'hw_arm']),
   frame: new Set(['frame']),
 };
 
@@ -128,12 +135,21 @@ function pgMeta(pg) {
 
 function renderPorts() {
   const grid = $('#portsGrid');
+  const hwSynced = !S.hw || S.hw.synced;
   grid.innerHTML = S.ports.map((p) => {
     const pgs = S.port_groups.filter((x) => x.port_id === p.id);
     const terms = S.terminals.filter((t) => t.port_id === p.id);
     const pills = pgs.map((pg) => {
       const m = pgMeta(pg);
-      return `<span class="pg-pill ${m.cls}" title="${escapeHtml(pg.group_name)}"><span class="dot"></span>${escapeHtml(m.text)}</span>`;
+      // 该端口-组当前在转发名单中时，标注本帧口径下的承载路径（全局同步策略）。
+      let pathTag = '';
+      if (pg.tracked && pg.forwarding) {
+        pathTag = hwSynced
+          ? '<i class="pg-path path-hw" title="硬件表已装当前名单，走硬件转发">HW</i>'
+          : '<i class="pg-path path-sw" title="硬件表在途/失败/过时，本端口走软件兜底">SW</i>';
+      }
+      return `<span class="pg-pill ${m.cls}" title="${escapeHtml(pg.group_name)}">
+        <span class="dot"></span>${escapeHtml(m.text)}${pathTag}</span>`;
     }).join('');
 
     const rows = terms.map((t) => {
@@ -295,12 +311,29 @@ function renderRounds() {
 }
 
 /* --------------------------------------------------------------- 渲染：帧 */
+function pathBadge(d) {
+  if (d.state !== 'delivered' || !d.path) return '';
+  if (d.path === 'hardware') {
+    return '<span class="path-badge path-hw" title="硬件按已装名单转发本帧这一份">⚙ 硬件</span>';
+  }
+  return '<span class="path-badge path-sw" title="硬件表未就位，软件按当前名单兜底送一份">⇄ 软件</span>';
+}
+
+function framePathSummary(frame) {
+  const ps = frame.path_summary || { hardware: 0, software: 0 };
+  if (!frame.delivered_ports) return '<span class="frame-path-sum path-none">无送达端口</span>';
+  const parts = [];
+  if (ps.hardware) parts.push(`<span class="fps-tag fps-hw">硬件 ×${ps.hardware}</span>`);
+  if (ps.software) parts.push(`<span class="fps-tag fps-sw">软件 ×${ps.software}</span>`);
+  return `<span class="frame-path-sum">本帧路径：${parts.join('')}</span>`;
+}
+
 function renderFrames() {
   const box = $('#frameResult');
   const hist = $('#frameHistory');
   if (!S.frames.length) {
     box.className = 'frame-result empty';
-    box.innerHTML = '<div class="frame-empty-hint">尚未发送帧。选择组播组后点击按钮，可看到这一帧到达哪些交换机端口、哪些在线终端。</div>';
+    box.innerHTML = '<div class="frame-empty-hint">尚未发送帧。选择组播组后点击按钮，可看到这一帧到达哪些交换机端口、哪些在线终端，以及每个端口这一份走<b>硬件</b>还是<b>软件</b>路径。</div>';
     hist.hidden = true;
     return;
   }
@@ -317,17 +350,20 @@ function renderFrames() {
       <span class="frame-meta">${Number(frame.t).toFixed(1)}s / ${frame.clock}</span>
       <span class="frame-meta">${escapeHtml(frame.payload)}</span>
       <span class="frame-count ${cls}">送达 ${frame.delivered_ports}/${total} 相关端口</span>
+      ${framePathSummary(frame)}
     </div>
     <div class="delivery-grid">
       ${frame.deliveries.map((d) => {
-        const cls = d.state === 'delivered' ? 'ok' : d.state;
+        const dCls = d.state === 'delivered' ? 'ok' : d.state;
         return `
-        <div class="delivery ${cls}">
+        <div class="delivery ${dCls}">
           <div class="delivery-head">
             <span class="delivery-icon">${d.state === 'delivered' ? '✓' : d.state === 'stopped' ? '✕' : '–'}</span>
             <span class="delivery-port">${d.port_name} · ${escapeHtml(d.port_label)}<small>${escapeHtml(d.location)}</small></span>
+            ${pathBadge(d)}
           </div>
           <div class="delivery-reason">${escapeHtml(d.reason)}</div>
+          ${d.path_reason ? `<div class="delivery-path-reason ${d.path === 'hardware' ? 'is-hw' : 'is-sw'}">${escapeHtml(d.path_reason)}</div>` : ''}
           <div class="delivery-members">
             ${d.member_names.length
               ? d.member_names.map((n) => `<span class="member-chip">${escapeHtml(n)}</span>`).join('')
@@ -338,14 +374,184 @@ function renderFrames() {
     </div>`;
 
   hist.hidden = false;
-  hist.innerHTML = `<div class="frame-history-title">最近帧（点击回看投递结果）</div>` +
-    S.frames.slice(0, 8).map((f) => `
+  hist.innerHTML = `<div class="frame-history-title">最近帧（点击回看投递路径）</div>` +
+    S.frames.slice(0, 8).map((f) => {
+      const ps = f.path_summary || {};
+      const pathMini = f.delivered_ports
+        ? `<span class="fh-path ${ps.software ? 'has-sw' : 'all-hw'}" title="硬件×${ps.hardware || 0} 软件×${ps.software || 0}">${ps.software ? `HW${ps.hardware || 0}/SW${ps.software}` : `HW${ps.hardware || 0}`}</span>`
+        : '<span class="fh-path none">—</span>';
+      return `
       <button type="button" class="frame-history-row ${f.id === frame.id ? 'is-selected' : ''}" data-frame="${f.id}">
         <span class="fh-id">${f.id}</span>
         <span class="fh-t">T+${Number(f.t).toFixed(1)}s</span>
         <span class="fh-group">${f.group_addr}</span>
+        ${pathMini}
         <span class="fh-count ${f.delivered_ports >= f.candidate_ports ? 'good' : 'bad'}">${f.delivered_ports}/${f.candidate_ports} 端口</span>
-      </button>`).join('');
+      </button>`;
+    }).join('');
+}
+
+/* --------------------------------------------------------------- 渲染：硬件写表 */
+function hwKeyLabel(key) {
+  const [pid, gid] = key.split('|');
+  const p = S.ports.find((x) => x.id === pid);
+  const g = S.groups.find((x) => x.id === gid);
+  return `${p ? p.name : pid} · ${g ? g.addr : gid}`;
+}
+
+function hwChip(key, state) {
+  // state: desired（当前名单）/ installed-ok / installed-extra / desired-missing
+  const cls = {
+    desired: 'hw-chip hw-chip-desired',
+    'installed-ok': 'hw-chip hw-chip-installed ok',
+    'installed-extra': 'hw-chip hw-chip-installed extra',
+    'desired-missing': 'hw-chip hw-chip-desired missing',
+  }[state] || 'hw-chip';
+  const title = state === 'installed-extra'
+    ? '硬件已装但当前名单已移除：等待写表删除'
+    : state === 'desired-missing'
+      ? '当前名单需要但硬件尚未装入：写表完成前走软件'
+      : hwKeyLabel(key);
+  return `<span class="${cls}" title="${escapeHtml(title)}">${escapeHtml(hwKeyLabel(key))}</span>`;
+}
+
+function renderHw() {
+  if (!S.hw) return;
+  const hw = S.hw;
+
+  // 写表耗时输入（用户正在编辑时不覆盖）
+  syncInputValue($('#cfgHwDuration'), hw.duration);
+
+  // 故障注入按钮状态
+  const armBtn = $('#failArmBtn');
+  armBtn.classList.toggle('is-armed', !!hw.fail_armed);
+  armBtn.setAttribute('aria-pressed', String(!!hw.fail_armed));
+  armBtn.textContent = hw.fail_armed ? '⚡ 已注入：下一笔写表将失败（点击取消）' : '⚡ 指定下一笔写表失败';
+
+  // 版本与计数
+  $('#hwDesiredVer').textContent = `v${hw.desired_version}`;
+  $('#hwInstalledVer').textContent = `v${hw.installed_version}`;
+  $('#hwDesiredCount').textContent = `${hw.desired_keys.length} 条`;
+  $('#hwInstalledCount').textContent = `${hw.installed_keys.length} 条`;
+
+  const installedSet = new Set(hw.installed_keys);
+  const desiredSet = new Set(hw.desired_keys);
+
+  $('#hwDesiredChips').innerHTML = hw.desired_keys.length
+    ? hw.desired_keys.map((k) => hwChip(k, installedSet.has(k) ? 'desired' : 'desired-missing')).join('')
+    : '<span class="hw-empty">当前名单为空（所有相关端口均停转）</span>';
+  $('#hwInstalledChips').innerHTML = hw.installed_keys.length
+    ? hw.installed_keys.map((k) => hwChip(k, desiredSet.has(k) ? 'installed-ok' : 'installed-extra')).join('')
+    : '<span class="hw-empty">硬件表为空</span>';
+
+  // 差异摘要
+  const diffParts = [];
+  if (hw.pending_keys.length) {
+    diffParts.push(`<span class="hw-diff-tag diff-add">待写入 ${hw.pending_keys.length}：${hw.pending_keys.map(hwKeyLabel).join('、')}</span>`);
+  }
+  if (hw.stale_keys.length) {
+    diffParts.push(`<span class="hw-diff-tag diff-remove">待移除 ${hw.stale_keys.length}：${hw.stale_keys.map(hwKeyLabel).join('、')}</span>`);
+  }
+  $('#hwDiff').innerHTML = diffParts.length
+    ? `<span class="hw-diff-label">名单差异：</span>${diffParts.join('')}`
+    : '<span class="hw-diff-label">名单差异：</span><span class="hw-diff-tag diff-sync">已装名单与当前名单完全一致</span>';
+
+  // 同步横幅
+  const banner = $('#hwSyncBanner');
+  if (hw.synced) {
+    const resume = hw.last_resume_t != null
+      ? `最近一次恢复硬件转发：<b>T+${Number(hw.last_resume_t).toFixed(1)}s</b>（${escapeHtml(hw.last_resume_clock || '')}），累计恢复 ${hw.resume_count} 次`
+      : '初始硬件表即与当前名单一致，T+0 起各端口走硬件转发';
+    banner.className = 'hw-sync-banner is-synced';
+    banner.innerHTML = `<span class="hsb-icon">✓</span><div><b>硬件表已装好当前名单，数据路径 = 硬件转发</b><small>${resume}</small></div>`;
+  } else if (hw.active_write) {
+    const w = hw.active_write;
+    banner.className = 'hw-sync-banner is-writing';
+    banner.innerHTML = `<span class="hsb-icon hsb-spin">●</span><div>
+      <b>写表 ${w.id} 进行中（第 ${w.attempt} 次 · ${escapeHtml(w.reason_text)}）</b>
+      <small>目标 v${w.target_version} / ${w.target_count} 条；预计 T+${Number(w.finish_at).toFixed(1)}s（${escapeHtml(w.finish_clock)}）出结果；当前帧改走软件兜底</small>
+    </div>`;
+  } else {
+    const failed = hw.writes.find((w) => w.status === 'failed');
+    if (failed) {
+      banner.className = 'hw-sync-banner is-failed';
+      banner.innerHTML = `<span class="hsb-icon">✕</span><div>
+        <b>写表 ${failed.id} 失败：硬件表保持旧名单，数据路径 = 软件兜底</b>
+        <small>${escapeHtml(failed.error || '写入失败')}；可点下方「重试此笔」写入当前最新名单</small>
+      </div>`;
+    } else {
+      banner.className = 'hw-sync-banner is-stale';
+      banner.innerHTML = '<span class="hsb-icon">…</span><div><b>硬件已装名单过时，数据路径 = 软件兜底</b><small>等待下一笔写表完成后恢复硬件转发</small></div>';
+    }
+  }
+
+  // 在途进度条（按虚拟时钟计算）
+  const pw = $('#hwProgressWrap');
+  if (hw.active_write) {
+    const w = hw.active_write;
+    const span = Math.max(0.001, w.finish_at - w.created_t);
+    const pct = Math.max(2, Math.min(100, ((S.now - w.created_t) / span) * 100));
+    const remain = Math.max(0, w.finish_at - S.now);
+    pw.hidden = false;
+    $('#hwProgressHead').innerHTML =
+      `<span><b>${w.id}</b> 写表进度</span>` +
+      `<span class="hw-progress-time">T+${Number(S.now).toFixed(1)}s → T+${Number(w.finish_at).toFixed(1)}s ｜ 剩余约 ${remain.toFixed(1)}s（虚拟）</span>`;
+    $('#hwProgressBar').style.width = `${pct.toFixed(1)}%`;
+  } else {
+    pw.hidden = true;
+    $('#hwProgressBar').style.width = '0%';
+  }
+
+  // 恢复时刻行（始终展示关键事实）
+  const resumeRow = $('#hwResumeRow');
+  if (hw.last_resume_t != null) {
+    resumeRow.className = 'hw-resume-row is-done';
+    resumeRow.innerHTML = `🕒 <span>恢复硬件转发时刻：<b>T+${Number(hw.last_resume_t).toFixed(1)}s</b> · ${escapeHtml(hw.last_resume_clock || '')}（第 ${hw.resume_count} 次追平）</span>`;
+  } else if (hw.synced) {
+    resumeRow.className = 'hw-resume-row is-done';
+    resumeRow.innerHTML = '🕒 <span>恢复硬件转发时刻：<b>T+0.0s</b> · 08:00:00.0（初始表已装，无需追赶）</span>';
+  } else {
+    resumeRow.className = 'hw-resume-row is-pending';
+    resumeRow.innerHTML = '🕒 <span>恢复硬件转发时刻：<b>尚未恢复</b>（当前由软件按当前名单送流）</span>';
+  }
+
+  // 重试最近失败按钮可用性
+  const latestFailed = hw.writes.find((w) => w.status === 'failed');
+  const retryBtn = $('#hwRetryLatestBtn');
+  retryBtn.disabled = !latestFailed || !!hw.active_write;
+  retryBtn.textContent = latestFailed
+    ? `↻ 重试最近失败笔（${latestFailed.id}）`
+    : '↻ 重试最近失败笔';
+
+  // 写表记录（最新在前；W0000 基线精简展示）
+  const log = $('#hwWriteLog');
+  log.innerHTML = hw.writes.map((w) => {
+    const statusCls = `wr-${w.status}`;
+    const statusText = w.status === 'pending' ? '写表中' : w.status === 'success' ? '✓ 成功' : '✕ 失败';
+    const attemptText = w.reason === 'baseline' ? '基线' : `第 ${w.attempt} 次`;
+    const reasonMap = {
+      baseline: '初始预装', stop: '停转后写表', restore: '入组恢复写表',
+      catchup: '途中再变自动补发', retry: '失败后重试',
+    };
+    const timing = w.reason === 'baseline'
+      ? 'T+0.0s 预装完成 · 4 条表项'
+      : `发起 T+${Number(w.created_t).toFixed(1)}s · 结果 T+${w.result_t != null ? Number(w.result_t).toFixed(1) : '—'}s · 耗时 ${fmtNum(w.duration)}s · 目标 v${w.target_version} / ${w.target_count} 条`;
+    const mid = w.mid_changes ? `<span class="wr-mid" title="写表在途期间当前名单又变化">⚠ 途中再变 ×${w.mid_changes}</span>` : '';
+    const retryLink = w.retried_from ? `<span class="wr-retry-link">重试自 ${escapeHtml(w.retried_from)}</span>` : '';
+    return `
+      <div class="hw-write-row ${statusCls}">
+        <div class="hw-wr-head">
+          <span class="hw-wr-id">${w.id}</span>
+          <span class="hw-wr-attempt">${attemptText}</span>
+          <span class="hw-wr-reason" title="${escapeHtml(w.reason_text)}">${escapeHtml(reasonMap[w.reason] || w.reason)}</span>
+          ${retryLink}${mid}
+          <span class="hw-wr-status">${statusText}</span>
+        </div>
+        <div class="hw-wr-meta">${timing}</div>
+        ${w.error ? `<div class="hw-wr-error">✕ ${escapeHtml(w.error)}</div>` : ''}
+        ${w.status === 'failed' ? `<div class="hw-wr-actions"><button type="button" class="btn btn-sm btn-retry" data-hw-retry="${w.id}">↻ 重试此笔</button></div>` : ''}
+      </div>`;
+  }).join('');
 }
 
 /* --------------------------------------------------------------- 渲染：时间线 */
@@ -381,8 +587,9 @@ function renderAll() {
   renderClock();
   renderGroups();
   renderPorts();
-  renderRounds();
   renderFrames();
+  renderHw();
+  renderRounds();
   renderEvents();
   renderScenarios();
   $('#healthBadge').classList.add('is-ok');
@@ -580,7 +787,11 @@ function bindEvents() {
       selectedFrameId = data.frame.id;
       renderAll();
       const f = data.frame;
-      toast(`帧 ${f.id} 已发送：送达 ${f.delivered_ports}/${f.candidate_ports} 个相关端口`,
+      const ps = f.path_summary || {};
+      const pathText = f.delivered_ports
+        ? `路径 硬件×${ps.hardware || 0}/软件×${ps.software || 0}`
+        : '无送达端口';
+      toast(`帧 ${f.id} 已发送：送达 ${f.delivered_ports}/${f.candidate_ports} 个相关端口，${pathText}`,
         f.delivered_ports === f.candidate_ports ? 'ok' : 'info', 4200);
     } catch (e) {
       toast(e.message, 'err');
@@ -597,6 +808,70 @@ function bindEvents() {
     renderFrames();
     $$('.frame-history-row').forEach((r) => r.classList.toggle('is-selected', r.dataset.frame === selectedFrameId));
   });
+
+  // 硬件写表：应用写表耗时 H
+  const applyHwCfg = async () => {
+    const msg = $('#hwCfgMsg');
+    const h = parseFloat($('#cfgHwDuration').value);
+    if (Number.isNaN(h) || h < 0.2 || h > 30) {
+      msg.textContent = '写表耗时需在 0.2 ~ 30 秒之间';
+      msg.className = 'form-msg err';
+      toast('硬件写表耗时需在 0.2 ~ 30 秒之间', 'err');
+      if (S) $('#cfgHwDuration').value = S.hw.duration;
+      return;
+    }
+    try {
+      const data = await postAction('/api/config', { hw_write_duration: h });
+      S = data.snapshot; renderAll();
+      msg.textContent = '已应用，对之后新建的写表生效';
+      msg.className = 'form-msg ok';
+      setTimeout(() => { msg.textContent = ''; }, 2600);
+      toast(`硬件写表耗时已设为 ${fmtNum(S.hw.duration)}s`, 'ok', 2200);
+    } catch (e) {
+      msg.textContent = e.message;
+      msg.className = 'form-msg err';
+      toast(e.message, 'err', 5000);
+      if (S) $('#cfgHwDuration').value = S.hw.duration;
+    }
+  };
+  $('#applyHwCfgBtn').addEventListener('click', applyHwCfg);
+  $('#cfgHwDuration').addEventListener('keydown', (e) => { if (e.key === 'Enter') applyHwCfg(); });
+
+  // 硬件写表：一次性故障注入开关
+  $('#failArmBtn').addEventListener('click', async () => {
+    const next = !(S && S.hw && S.hw.fail_armed);
+    const btn = $('#failArmBtn');
+    btn.disabled = true;
+    try {
+      const data = await api('/api/hw/fail-arm', { method: 'POST', body: { armed: next } });
+      S = data.snapshot; renderAll();
+      toast(next ? '已指定：下一笔写表完成时将失败' : '已取消写表失败注入', next ? 'err' : 'info', 3600);
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // 硬件写表：重试（写表记录内的单笔按钮，事件委托）
+  const doRetry = async (writeId) => {
+    try {
+      const body = writeId ? { write_id: writeId } : {};
+      const data = await api('/api/hw/retry', { method: 'POST', body });
+      S = data.snapshot; renderAll();
+      toast(`已发起重试 ${data.write.id}（第 ${data.write.attempt} 次尝试，预计 T+${Number(data.write.finish_at).toFixed(1)}s 出结果）`, 'ok', 4200);
+    } catch (e) {
+      toast(e.message, 'err', 5000);
+      if (S) renderHw();
+    }
+  };
+  $('#hwWriteLog').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-hw-retry]');
+    if (!btn) return;
+    btn.disabled = true;
+    doRetry(btn.dataset.hwRetry);
+  });
+  $('#hwRetryLatestBtn').addEventListener('click', () => doRetry(undefined));
 
   // 时间线过滤
   $('#eventFilter').addEventListener('click', (e) => {

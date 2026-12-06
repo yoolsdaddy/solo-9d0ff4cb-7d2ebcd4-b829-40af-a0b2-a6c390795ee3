@@ -20,8 +20,8 @@
         </svg>
       </div>
       <div class="brand-text">
-        <h1>教室直播 IPv4 组播 · 离组演练台</h1>
-        <p>IGMP Leave 核对状态机 ｜ 端口级查询 / 延时应答 / 超时停转 / 入组恢复 ｜ Flask 虚拟时钟</p>
+        <h1>教室直播 IPv4 组播 · 离组与硬件写表演练台</h1>
+        <p>IGMP Leave 核对状态机 ｜ 端口级查询 / 延时应答 / 超时停转 / 入组恢复 ｜ 硬件表写表耗时 / 失败重试 / 软件兜底 ｜ Flask 虚拟时钟</p>
       </div>
     </div>
     <div class="top-actions">
@@ -123,9 +123,69 @@
           </button>
         </div>
         <div id="frameResult" class="frame-result empty">
-          <div class="frame-empty-hint">尚未发送帧。选择组播组后点击按钮，可看到这一帧到达哪些交换机端口、哪些在线终端。</div>
+          <div class="frame-empty-hint">尚未发送帧。选择组播组后点击按钮，可看到这一帧到达哪些交换机端口、哪些在线终端，以及每个端口这一份走<b>硬件</b>还是<b>软件</b>路径。</div>
         </div>
         <div class="frame-history" id="frameHistory" hidden></div>
+      </article>
+
+      <article class="card hw-card" id="hwCard">
+        <h2 class="card-title"><span class="step-no step-no-hw">HW</span>硬件写表演练 · 名单同步与路径切换</h2>
+        <p class="card-sub">
+          软件按<b>当前名单</b>送流，硬件按<b>已装名单</b>送流。入组恢复 / 核对停转会更新当前名单并自动写表；
+          写表沿同一虚拟时钟耗时 H 秒。<b>写表在途、失败或已装过时，帧改走软件按当前名单兜底；当前名单装好后才恢复硬件转发。</b>
+          每帧只向当时应转发的端口各送一份。
+        </p>
+
+        <div class="hw-policy">
+          <span class="hw-policy-item"><i class="hw-dot hw-dot-hw"></i>已装＝当前且无在途 → <b>硬件转发</b></span>
+          <span class="hw-policy-item"><i class="hw-dot hw-dot-sw"></i>在途 / 失败 / 过时 → <b>软件兜底</b></span>
+          <span class="hw-policy-item"><i class="hw-dot hw-dot-fail"></i>下一笔可注入失败 → <b>人工重试</b></span>
+        </div>
+
+        <div class="hw-controls">
+          <label class="field hw-duration-field">
+            <span class="field-label">后续写表耗时 H（秒）</span>
+            <input type="number" id="cfgHwDuration" min="0.2" max="30" step="0.1" value="2.0" inputmode="decimal">
+            <small class="field-hint">对之后新建的写表生效（含自动补发与重试）</small>
+          </label>
+          <button class="btn btn-primary" id="applyHwCfgBtn" type="button">应用耗时</button>
+          <button class="btn btn-fail-arm" id="failArmBtn" type="button" aria-pressed="false">⚡ 指定下一笔写表失败</button>
+          <span class="form-msg" id="hwCfgMsg"></span>
+        </div>
+
+        <div class="hw-sync-banner" id="hwSyncBanner"><!-- JS 渲染同步状态与恢复时刻 --></div>
+
+        <div class="hw-lists">
+          <div class="hw-list-col">
+            <div class="hw-list-title">
+              软件当前名单 <span class="hw-ver" id="hwDesiredVer">v0</span>
+              <span class="hw-list-count" id="hwDesiredCount"></span>
+            </div>
+            <div class="hw-chips" id="hwDesiredChips"></div>
+          </div>
+          <div class="hw-list-mid" aria-hidden="true">⇄</div>
+          <div class="hw-list-col">
+            <div class="hw-list-title">
+              硬件已装名单 <span class="hw-ver" id="hwInstalledVer">v0</span>
+              <span class="hw-list-count" id="hwInstalledCount"></span>
+            </div>
+            <div class="hw-chips" id="hwInstalledChips"></div>
+          </div>
+        </div>
+        <div class="hw-diff" id="hwDiff"></div>
+
+        <div class="hw-progress-wrap" id="hwProgressWrap" hidden>
+          <div class="hw-progress-head" id="hwProgressHead"></div>
+          <div class="hw-progress"><span class="hw-progress-bar" id="hwProgressBar"></span></div>
+        </div>
+
+        <div class="hw-resume-row" id="hwResumeRow"></div>
+
+        <div class="hw-writes-head">
+          <h3 class="hw-writes-title">写表结果记录</h3>
+          <button class="btn btn-sm btn-retry-latest" id="hwRetryLatestBtn" type="button">↻ 重试最近失败笔</button>
+        </div>
+        <div class="hw-write-log" id="hwWriteLog"></div>
       </article>
 
       <article class="card rounds-card">
@@ -143,6 +203,7 @@
             <button type="button" class="chip" data-filter="membership">入 / 离组</button>
             <button type="button" class="chip" data-filter="query">查询 / 应答</button>
             <button type="button" class="chip" data-filter="verdict">结论 / 停转 / 恢复</button>
+            <button type="button" class="chip" data-filter="hardware">硬件写表</button>
             <button type="button" class="chip" data-filter="frame">直播帧</button>
           </span>
         </h2>
@@ -154,7 +215,7 @@
   <footer class="footer">
     <span>Flask + 原生 JS ｜ 仿真引擎位于 <code>app/engine.py</code>（无第三方依赖，可独立单测）</span>
     <span class="footer-sep">·</span>
-    <span>接口文档：<code>GET /api/state</code>、<code>POST /api/clock/advance</code>、<code>POST /api/frame</code></span>
+    <span>接口：<code>GET /api/state</code>、<code>POST /api/config</code>（含 hw_write_duration）、<code>POST /api/hw/fail-arm</code>、<code>POST /api/hw/retry</code>、<code>POST /api/frame</code></span>
   </footer>
 
   <div class="toast-stack" id="toastStack" aria-live="assertive"></div>
