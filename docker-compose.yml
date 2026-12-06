@@ -1,0 +1,18 @@
+services:
+  multicast-leave-drill:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: multicast-leave-drill:latest
+    container_name: multicast-leave-drill
+    ports:
+      - "5000:5000"
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:5000/api/health', timeout=3); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 3s

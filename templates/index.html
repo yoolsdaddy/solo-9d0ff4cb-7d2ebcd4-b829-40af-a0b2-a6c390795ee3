@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>教室 IPv4 组播 · 离组演练台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2.5" y="9" width="19" height="11" rx="2"/>
+          <path d="M7 9V6a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v3"/>
+          <circle cx="7.5" cy="14.5" r="1.2" fill="currentColor" stroke="none"/>
+          <circle cx="12" cy="14.5" r="1.2" fill="currentColor" stroke="none"/>
+          <circle cx="16.5" cy="14.5" r="1.2" fill="currentColor" stroke="none"/>
+          <path d="M12 20v2.5M8.5 22.5h7"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <h1>教室直播 IPv4 组播 · 离组演练台</h1>
+        <p>IGMP Leave 核对状态机 ｜ 端口级查询 / 延时应答 / 超时停转 / 入组恢复 ｜ Flask 虚拟时钟</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="health" id="healthBadge" title="GET /api/health"><i class="health-dot"></i><span id="healthText">连接中…</span></span>
+      <button class="btn btn-ghost-light" id="resetBtn" type="button">↺ 重置演练</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ===================== 左列：参数 / 时钟 / 拓扑 / 剧本 ===================== -->
+    <section class="col col-left">
+      <article class="card">
+        <h2 class="card-title"><span class="step-no">1</span>演练参数</h2>
+        <div class="form-grid">
+          <label class="field">
+            <span class="field-label">应答时长 W（秒）</span>
+            <input type="number" id="cfgWindow" min="0.2" max="60" step="0.1" value="3.0" inputmode="decimal">
+            <small class="field-hint">查询发出后，等待终端延时回报的窗口</small>
+          </label>
+          <label class="field">
+            <span class="field-label">停转时限 D（秒）</span>
+            <input type="number" id="cfgDeadline" min="0.2" max="120" step="0.1" value="8.0" inputmode="decimal">
+            <small class="field-hint">自本轮首条离组通知起，无有效回报则此时停流</small>
+          </label>
+        </div>
+        <div class="inline-actions">
+          <button class="btn btn-primary" id="applyConfigBtn" type="button">应用参数</button>
+          <span class="form-msg" id="cfgMsg"></span>
+        </div>
+        <details class="rule-help">
+          <summary>核对规则（与题目约定一致）</summary>
+          <ul>
+            <li>首条离组开启一轮核对：记录起点 <b>t0</b>，交换机立即向该端口发查询。</li>
+            <li>仍在组内的终端按各自「应答延时」回报；回报落在 W 窗口内即有效。</li>
+            <li>窗口内有有效回报，<b>或</b>核对期间有新入组 → 继续送流并结束本轮。</li>
+            <li>一直无人有效回报 → 在 <b>t0 + D</b> 停止向该端口送流；同轮后续离组沿用 t0。</li>
+            <li>停转后收到入组通知 → 立即恢复，不必推进时钟。</li>
+          </ul>
+        </details>
+      </article>
+
+      <article class="card clock-card">
+        <h2 class="card-title"><span class="step-no">2</span>虚拟时钟</h2>
+        <div class="clock-display">
+          <div class="clock-t" id="clockT">T+0.0s</div>
+          <div class="clock-wall" id="clockWall">08:00:00.0</div>
+          <div class="clock-pending" id="clockPending">待触发定时事件 0 个</div>
+        </div>
+        <div class="clock-controls">
+          <label class="step-field">步长
+            <input type="number" id="stepInput" min="0.1" max="60" step="0.5" value="1" inputmode="decimal"> s
+          </label>
+          <button class="btn" id="advStepBtn" type="button">推进 +步长</button>
+          <button class="btn" id="adv1Btn" type="button">+1s</button>
+          <button class="btn" id="adv5Btn" type="button">+5s</button>
+          <button class="btn" id="advNextBtn" type="button">推进到下一事件</button>
+          <button class="btn btn-warn" id="autoBtn" type="button" aria-pressed="false">▶ 自动推进</button>
+        </div>
+      </article>
+
+      <article class="card topology-card">
+        <h2 class="card-title"><span class="step-no">3</span>交换机端口与样例终端</h2>
+        <p class="card-sub">交换机只按 <b>端口</b> 接收通知。点击终端行的「离组 / 入组」驱动演练，可直接修改每台终端的延时应答秒数。</p>
+        <div class="switch-node">
+          <span class="switch-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.5" y="8" width="19" height="9" rx="2"/>
+              <path d="M6 12.5h.01M10 12.5h.01M14 12.5h.01M18 12.5h.01"/>
+              <path d="M6 8V5.5M12 8V5.5M18 8V5.5M12 17v2.5"/>
+            </svg>
+          </span>
+          <div class="switch-text">
+            <b>组播交换机</b>
+            <small>按端口维护组播转发状态：离组 → 查询 → 延时应答 → 保留 / 停转</small>
+          </div>
+          <span class="switch-led" id="switchLed" title="引擎运行中"></span>
+        </div>
+        <div class="ports-grid" id="portsGrid"><!-- JS 渲染端口与终端 --></div>
+      </article>
+
+      <article class="card scenarios-card">
+        <h2 class="card-title">一键场景剧本</h2>
+        <p class="card-sub">每个剧本会先重置环境，再自动完成一组操作并弹出执行记录，便于快速验证关键路径。</p>
+        <div class="scenario-list" id="scenarioList"><!-- JS 渲染按钮 --></div>
+      </article>
+    </section>
+
+    <!-- ===================== 右列：帧投递 / 轮次时刻 / 时间线 ===================== -->
+    <section class="col col-right">
+      <article class="card frame-card">
+        <h2 class="card-title"><span class="step-no">4</span>样例直播帧投递</h2>
+        <div class="frame-controls">
+          <label class="frame-group-field">组播组
+            <select id="frameGroup" aria-label="选择组播组"></select>
+          </label>
+          <button class="btn btn-primary btn-lg" id="sendFrameBtn" type="button">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4 20-7z"/></svg>
+            发送一帧样例直播数据
+          </button>
+        </div>
+        <div id="frameResult" class="frame-result empty">
+          <div class="frame-empty-hint">尚未发送帧。选择组播组后点击按钮，可看到这一帧到达哪些交换机端口、哪些在线终端。</div>
+        </div>
+        <div class="frame-history" id="frameHistory" hidden></div>
+      </article>
+
+      <article class="card rounds-card">
+        <h2 class="card-title"><span class="step-no">5</span>核对轮次 · 查询与停转时刻</h2>
+        <div id="roundsPanel" class="rounds-panel">
+          <div class="placeholder">还没有核对轮次。在左侧让某台终端「离组」，这里会出现本轮的首离起点、查询时刻、应答截止与停转时刻。</div>
+        </div>
+      </article>
+
+      <article class="card events-card">
+        <h2 class="card-title events-title">
+          <span class="step-no">6</span>事件时间线
+          <span class="event-filters" id="eventFilter" role="tablist">
+            <button type="button" class="chip is-active" data-filter="all">全部</button>
+            <button type="button" class="chip" data-filter="membership">入 / 离组</button>
+            <button type="button" class="chip" data-filter="query">查询 / 应答</button>
+            <button type="button" class="chip" data-filter="verdict">结论 / 停转 / 恢复</button>
+            <button type="button" class="chip" data-filter="frame">直播帧</button>
+          </span>
+        </h2>
+        <div class="event-list" id="eventList" aria-live="polite"></div>
+      </article>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Flask + 原生 JS ｜ 仿真引擎位于 <code>app/engine.py</code>（无第三方依赖，可独立单测）</span>
+    <span class="footer-sep">·</span>
+    <span>接口文档：<code>GET /api/state</code>、<code>POST /api/clock/advance</code>、<code>POST /api/frame</code></span>
+  </footer>
+
+  <div class="toast-stack" id="toastStack" aria-live="assertive"></div>
+
+  <dialog id="scriptDialog" class="script-dialog">
+    <div class="dialog-head">
+      <h3 id="scriptDialogTitle">剧本执行记录</h3>
+      <button class="dialog-close" id="scriptDialogClose" type="button" aria-label="关闭">✕</button>
+    </div>
+    <p class="dialog-desc" id="scriptDialogDesc"></p>
+    <ol class="script-steps" id="scriptSteps"></ol>
+    <div class="dialog-foot">
+      <button class="btn btn-primary" id="scriptDialogTimeline" type="button">在时间线中查看</button>
+    </div>
+  </dialog>
+
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>

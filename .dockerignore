@@ -1,0 +1,12 @@
+.git
+.gitignore
+__pycache__/
+**/__pycache__/
+*.pyc
+.venv/
+venv/
+/tmp/
+*.log
+.DS_Store
+README.md
+tests/
